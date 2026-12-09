@@ -25,13 +25,21 @@ use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
+#[cfg(target_family = "wasm")]
+use std::time::{Duration, SystemTime};
 
 use ts_goport::api::proto::new_diagnostic_response;
+#[cfg(target_family = "wasm")]
+use ts_goport::contentmapper::hostimpl::ProcessExitState;
 use ts_goport::execute::execute_tsc::{GoTsc, TscCompilationHooks, command_line};
 use ts_goport::execute::tsc::{DiagnosticReporter, System, new_os_system};
+#[cfg(target_family = "wasm")]
+use ts_goport::execute::tsc::{ErrorWriter, Writer};
 use ts_goport::frontend::json::json_marshal;
 use ts_goport::frontend::tspath::normalize_path;
 use ts_goport::frontend::vfs::{Fs, OsOverride, install_os_override};
+#[cfg(target_family = "wasm")]
+use ts_goport::gostd::GoError;
 use ts_goport::gostd::context;
 use ts_goport::scanner_util::go_string_from_utf8;
 
@@ -54,6 +62,82 @@ thread_local! {
 }
 
 pub mod host;
+
+/// The wasm build's `System`: everything delegates to the os system except
+/// the clock. `sys.now()` and `sys.since_start()` feed the compile-time
+/// instrumentation, which nothing on a wasm host reads — and each call is
+/// a `clock_time_get` bridge crossing (about 96 per run, measured on the
+/// 30-line changed-guest benchmark). This system answers both from a
+/// synthetic monotonic tick instead of the host clock: one real read per
+/// run, then counter ticks. The recorded compile times are therefore not
+/// wall-clock times on wasm (they are never surfaced there: `--stats` and
+/// the compile-times report are not part of the wasm request surface).
+#[cfg(target_family = "wasm")]
+struct SyntheticClockSystem {
+    inner: Rc<dyn System>,
+    ticks: std::cell::Cell<u64>,
+    base: std::time::SystemTime,
+}
+
+#[cfg(target_family = "wasm")]
+impl SyntheticClockSystem {
+    fn new(inner: Rc<dyn System>) -> Self {
+        let base = inner.now();
+        Self {
+            inner,
+            ticks: std::cell::Cell::new(0),
+            base,
+        }
+    }
+
+    fn tick(&self) -> u64 {
+        let t = self.ticks.get() + 1;
+        self.ticks.set(t);
+        t
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl System for SyntheticClockSystem {
+    fn writer(&self) -> Writer {
+        self.inner.writer()
+    }
+    fn error_writer(&self) -> ErrorWriter {
+        self.inner.error_writer()
+    }
+    fn fs(&self) -> Rc<dyn Fs> {
+        self.inner.fs()
+    }
+    fn default_library_path(&self) -> String {
+        self.inner.default_library_path()
+    }
+    fn get_current_directory(&self) -> String {
+        self.inner.get_current_directory()
+    }
+    fn write_output_is_tty(&self) -> bool {
+        self.inner.write_output_is_tty()
+    }
+    fn get_width_of_terminal(&self) -> i32 {
+        self.inner.get_width_of_terminal()
+    }
+    fn get_environment_variable(&self, name: &str) -> (String, bool) {
+        self.inner.get_environment_variable(name)
+    }
+    fn spawn(
+        &self,
+        command: &[String],
+        dir: &str,
+        stderr: Option<Box<dyn std::io::Write + Send>>,
+    ) -> Result<Arc<dyn ProcessExitState>, GoError> {
+        self.inner.spawn(command, dir, stderr)
+    }
+    fn now(&self) -> SystemTime {
+        self.base + std::time::Duration::from_millis(self.tick())
+    }
+    fn since_start(&self) -> Duration {
+        std::time::Duration::from_millis(self.tick())
+    }
+}
 
 // The counting allocator of the wasm tests and the memory soaks.
 #[cfg(all(test, any(target_family = "wasm", feature = "soak")))]
@@ -107,6 +191,19 @@ fn is_build(args: &[String]) -> bool {
             "-b" | "--b" | "-build" | "--build"
         )
     })
+}
+
+/// The wasm build answers the clock from a synthetic tick (see
+/// `SyntheticClockSystem`); native builds use the os system as they are.
+#[cfg(target_family = "wasm")]
+fn make_system() -> Result<Rc<dyn System>, ts_goport::execute::tsc::ExitStatus> {
+    new_os_system()
+        .map(|sys| -> Rc<dyn System> { Rc::new(SyntheticClockSystem::new(Rc::new(sys))) })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn make_system() -> Result<Rc<dyn System>, ts_goport::execute::tsc::ExitStatus> {
+    new_os_system().map(|sys| -> Rc<dyn System> { Rc::new(sys) })
 }
 
 /// Runs one request (see the crate comment) and returns the exit status and
@@ -204,8 +301,8 @@ pub fn run(request: &str) -> (i32, String) {
         }
     }
     ts_goport::execute::tsc::stdio::init();
-    let sys: Rc<dyn System> = match new_os_system() {
-        Ok(sys) => Rc::new(sys),
+    let sys: Rc<dyn System> = match make_system() {
+        Ok(sys) => sys,
         Err(status) => return (status.code(), String::new()),
     };
 
