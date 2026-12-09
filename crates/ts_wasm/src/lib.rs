@@ -63,6 +63,10 @@ mod test_alloc;
 #[cfg(all(test, feature = "soak"))]
 mod soak;
 
+// Timing benches of the changed-guest flow (measurement only, `#[ignore]`).
+#[cfg(all(test, feature = "soak"))]
+mod chain_bench;
+
 /// Report the diagnostics as JSON in the reply, not as text on stdout.
 pub const FLAG_DIAGNOSTICS_JSON: u32 = 1;
 /// The host file system ignores case (as on macOS and Windows).
