@@ -32,6 +32,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::SystemTime;
 
 use crate::contentmapper::{Mapper, Project, SourceFiles};
 use crate::frontend::prelude::*;
@@ -311,6 +312,162 @@ pub fn end_run() {
 /// `CachedFs` compiler host, as a one-run process makes).
 struct MultiRunHost {
     inner: Rc<dyn CompilerHost>,
+    /// The run's cached file system (see `RunFs`), made once on first use.
+    run_fs: RefCell<Option<Rc<RunFs>>>,
+}
+
+/// The run's cached view of the host file system. Within one run the
+/// host's files are fixed (the host syncs its files before the run; the
+/// held fs's stamps only move on a write), so the answers of stat,
+/// exists, entries, realpath and repeated `read_file`s are stable — and
+/// on a wasm host every answer crosses the ts_host bridge, which a
+/// 30-line changed-guest run does ~240 times. This layer serves the
+/// repeats from memory: per run, each unique answer costs one crossing.
+/// A write through this layer (an emit run) invalidates the path and
+/// everything under it. The cache dies with the run (`wrap_host` makes
+/// one `MultiRunHost` per run), so nothing can go stale across runs.
+struct RunFs {
+    inner: Rc<dyn Fs>,
+    texts: RefCell<FxHashMap<String, Option<String>>>,
+    stats: RefCell<FxHashMap<String, Option<FileInfo>>>,
+    file_exists: RefCell<FxHashMap<String, bool>>,
+    directory_exists: RefCell<FxHashMap<String, bool>>,
+    entries: RefCell<FxHashMap<String, Entries>>,
+    realpaths: RefCell<FxHashMap<String, String>>,
+}
+
+impl RunFs {
+    /// Drops `path` and everything under it from every cache.
+    fn invalidate(&self, path: &str) {
+        let prefix = if path.ends_with('/') {
+            path.to_string()
+        } else {
+            format!("{path}/")
+        };
+        let under = |cached: &str| cached == path || cached.starts_with(&prefix);
+        self.texts.borrow_mut().retain(|cached, _| !under(cached));
+        self.stats.borrow_mut().retain(|cached, _| !under(cached));
+        self.file_exists
+            .borrow_mut()
+            .retain(|cached, _| !under(cached));
+        self.directory_exists
+            .borrow_mut()
+            .retain(|cached, _| !under(cached));
+        self.entries.borrow_mut().retain(|cached, _| !under(cached));
+        self.realpaths
+            .borrow_mut()
+            .retain(|cached, _| !under(cached));
+    }
+}
+
+impl Fs for RunFs {
+    fn use_case_sensitive_file_names(&self) -> bool {
+        self.inner.use_case_sensitive_file_names()
+    }
+
+    fn file_exists(&self, path: &str) -> bool {
+        if let Some(ret) = self.file_exists.borrow().get(path) {
+            return *ret;
+        }
+        let ret = self.inner.file_exists(path);
+        self.file_exists.borrow_mut().insert(path.to_string(), ret);
+        ret
+    }
+
+    fn read_file(&self, path: &str) -> (String, bool) {
+        if let Some(ret) = self.texts.borrow().get(path) {
+            if let Some(text) = ret {
+                return (text.clone(), true);
+            }
+            return (String::new(), false);
+        }
+        let (text, ok) = self.inner.read_file(path);
+        self.texts
+            .borrow_mut()
+            .insert(path.to_string(), ok.then_some(text.clone()));
+        (text, ok)
+    }
+
+    fn write_file(&self, path: &str, data: &str) -> Result<(), FsError> {
+        let ret = self.inner.write_file(path, data);
+        if ret.is_ok() {
+            self.invalidate(path);
+        }
+        ret
+    }
+
+    fn append_file(&self, path: &str, data: &str) -> Result<(), FsError> {
+        let ret = self.inner.append_file(path, data);
+        if ret.is_ok() {
+            self.invalidate(path);
+        }
+        ret
+    }
+
+    fn remove(&self, path: &str) -> Result<(), FsError> {
+        let ret = self.inner.remove(path);
+        if ret.is_ok() {
+            self.invalidate(path);
+        }
+        ret
+    }
+
+    fn chtimes(
+        &self,
+        path: &str,
+        a_time: Option<SystemTime>,
+        m_time: Option<SystemTime>,
+    ) -> Result<(), FsError> {
+        let ret = self.inner.chtimes(path, a_time, m_time);
+        if ret.is_ok() {
+            self.invalidate(path);
+        }
+        ret
+    }
+
+    fn directory_exists(&self, path: &str) -> bool {
+        if let Some(ret) = self.directory_exists.borrow().get(path) {
+            return *ret;
+        }
+        let ret = self.inner.directory_exists(path);
+        self.directory_exists
+            .borrow_mut()
+            .insert(path.to_string(), ret);
+        ret
+    }
+
+    fn get_accessible_entries(&self, path: &str) -> Entries {
+        if let Some(ret) = self.entries.borrow().get(path) {
+            return ret.clone();
+        }
+        let ret = self.inner.get_accessible_entries(path);
+        self.entries
+            .borrow_mut()
+            .insert(path.to_string(), ret.clone());
+        ret
+    }
+
+    fn stat(&self, path: &str) -> Option<FileInfo> {
+        if let Some(ret) = self.stats.borrow().get(path) {
+            return ret.clone();
+        }
+        let ret = self.inner.stat(path);
+        self.stats
+            .borrow_mut()
+            .insert(path.to_string(), ret.clone());
+        ret
+    }
+
+    fn realpath(&self, path: &str) -> String {
+        if let Some(ret) = self.realpaths.borrow().get(path) {
+            return ret.clone();
+        }
+        let ret = self.inner.realpath(path);
+        self.realpaths
+            .borrow_mut()
+            .insert(path.to_string(), ret.clone());
+        ret
+    }
 }
 
 impl MultiRunHost {
@@ -345,7 +502,23 @@ impl MultiRunHost {
 
 impl CompilerHost for MultiRunHost {
     fn fs(&self) -> Rc<dyn Fs> {
-        self.inner.fs()
+        // The run's cached file system (see `RunFs`): made once, shared by
+        // every reader of the run, dropped with the run.
+        if self.run_fs.borrow().is_some() {
+            let fs: Rc<dyn Fs> = self.run_fs.borrow().as_ref().expect("run fs").clone();
+            return fs;
+        }
+        let fs = Rc::new(RunFs {
+            inner: self.inner.fs(),
+            texts: RefCell::default(),
+            stats: RefCell::default(),
+            file_exists: RefCell::default(),
+            directory_exists: RefCell::default(),
+            entries: RefCell::default(),
+            realpaths: RefCell::default(),
+        });
+        *self.run_fs.borrow_mut() = Some(Rc::clone(&fs));
+        fs
     }
 
     fn default_library_path(&self) -> String {
@@ -371,7 +544,7 @@ impl CompilerHost for MultiRunHost {
         let key = if bundled {
             Some((true, 0))
         } else {
-            let (text, ok) = self.inner.fs().read_file(&opts.file_name);
+            let (text, ok) = self.fs().read_file(&opts.file_name);
             ok.then(|| (false, xxh3_128(text.as_bytes())))
         };
         // The read's hash is the fingerprint's too (`RUN_HASHES`): the
@@ -555,7 +728,10 @@ pub(crate) fn wrap_host(host: Rc<dyn CompilerHost>) -> Rc<dyn CompilerHost> {
     if !is_enabled() {
         return host;
     }
-    Rc::new(MultiRunHost { inner: host })
+    Rc::new(MultiRunHost {
+        inner: host,
+        run_fs: RefCell::new(None),
+    })
 }
 
 // ---- semantic-diagnostic reuse (phase 9) ----
